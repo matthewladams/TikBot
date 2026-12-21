@@ -32,6 +32,7 @@ COPY calculator.py .
 COPY compressionMessages.py .
 COPY dbInteraction.py .
 COPY downloader.py .
+COPY llm_chat.py .
 COPY main.py .
 COPY tiktok_embed_fallback.py .
 COPY validator.py .

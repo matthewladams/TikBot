@@ -11,6 +11,7 @@ from unittest import mock
 
 import dbInteraction as db_module
 import downloader as downloader_module
+import llm_chat as llm_chat_module
 import tiktok_embed_fallback as tiktok_fallback_module
 from downloader import download_with_retries
 from calculator import calculateBitrate, calculateBitrateAudioOnly
@@ -110,9 +111,44 @@ class _FakeChannel:
         return None
 
 
+class _FakeTyping:
+    def __init__(self, channel):
+        self.channel = channel
+
+    async def __aenter__(self):
+        self.channel.typing_entered += 1
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+
+class _FakeDMChannel:
+    def __init__(self):
+        self.sent = []
+        self.typing_entered = 0
+
+    async def send(self, content=None, **kwargs):
+        file = kwargs.get("file")
+        self.sent.append({"content": content, "file": file})
+        if file and hasattr(file, "close"):
+            file.close()
+
+    def typing(self):
+        return _FakeTyping(self)
+
+
 class _FakeAuthor:
-    def __init__(self, name="test-user"):
+    def __init__(self, name="test-user", user_id=123456789):
         self.name = name
+        self.id = user_id
+        self.sent = []
+
+    async def send(self, content=None, **kwargs):
+        file = kwargs.get("file")
+        self.sent.append({"content": content, "file": file})
+        if file and hasattr(file, "close"):
+            file.close()
 
 
 class _FakeMessage:
@@ -939,6 +975,211 @@ class TestDbInteraction(unittest.TestCase):
             db_module.savePost("user", "id", "instagram", 1)
         connect.assert_called_once()
         fresh.commit.assert_called_once()
+
+    def test_dm_messages_persist_load_chronologically_and_clear(self):
+        connection, cursor = self._mock_connection()
+        cursor.fetchall.return_value = [
+            ("assistant", "second"),
+            ("user", "first"),
+        ]
+        with mock.patch.object(db_module, "conn", connection), \
+             mock.patch.object(db_module, "_dm_table_ready", False):
+            db_module.saveDmMessage(12345, "user", "first")
+            history = db_module.getRecentDmMessages(12345, limit=10)
+            db_module.clearDmMessages(12345)
+
+        self.assertEqual(
+            history,
+            [
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": "second"},
+            ],
+        )
+        executed_sql = [call.args[0] for call in cursor.execute.call_args_list]
+        self.assertTrue(any("CREATE TABLE IF NOT EXISTS public.dm_messages" in sql for sql in executed_sql))
+        self.assertTrue(any("INSERT INTO public.dm_messages" in sql for sql in executed_sql))
+        self.assertTrue(any("SELECT role, content FROM public.dm_messages" in sql for sql in executed_sql))
+        self.assertTrue(any("DELETE FROM public.dm_messages" in sql for sql in executed_sql))
+
+    def test_get_recent_dm_messages_returns_empty_when_limit_zero(self):
+        connection, cursor = self._mock_connection()
+        with mock.patch.object(db_module, "conn", connection):
+            self.assertEqual(db_module.getRecentDmMessages("123", limit=0), [])
+        cursor.execute.assert_not_called()
+
+
+class TestDmLlmChat(unittest.TestCase):
+
+    def test_allowlist_is_fail_closed_and_parses_multiple_separators(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(llm_chat_module.is_dm_chat_allowed(123))
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "TIKBOT_LLM_BASE_URL": "http://100.117.113.116:11434/v1",
+                "TIKBOT_LLM_MODEL": "gemma3:12b",
+                "TIKBOT_DM_ALLOWED_USERS": "111, 222\n333",
+            },
+            clear=True,
+        ):
+            self.assertTrue(llm_chat_module.is_dm_chat_allowed(111))
+            self.assertTrue(llm_chat_module.is_dm_chat_allowed("222"))
+            self.assertTrue(llm_chat_module.is_dm_chat_allowed(333))
+            self.assertFalse(llm_chat_module.is_dm_chat_allowed(999))
+
+    def test_split_discord_message_respects_limit(self):
+        text = ("hello world " * 250).strip()
+        chunks = llm_chat_module.split_discord_message(text, limit=200)
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(all(len(chunk) <= 200 for chunk in chunks))
+        self.assertEqual(" ".join(chunks), text)
+
+    def test_strip_reasoning_blocks_removes_leading_think_tags(self):
+        raw = "<think>internal thoughts</think>\n\nHello there!"
+        self.assertEqual(llm_chat_module._strip_reasoning_blocks(raw), "Hello there!")
+
+    def test_generate_dm_reply_loads_history_and_persists_turns(self):
+        saved = []
+        captured_messages = []
+
+        async def fake_load_history(uid, limit):
+            self.assertEqual(uid, "42")
+            self.assertEqual(limit, 5)
+            return [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hey"}]
+
+        async def fake_save_message(uid, role, content):
+            saved.append((uid, role, content))
+
+        async def fake_clear_history(_uid):
+            raise AssertionError("clear_history should not be called")
+
+        async def fake_completion(messages):
+            captured_messages.extend(messages)
+            return "Doing great!"
+
+        with mock.patch.dict(
+            os.environ,
+            {"TIKBOT_LLM_SYSTEM_PROMPT": "Be brief."},
+            clear=False,
+        ):
+            reply = asyncio.run(
+                llm_chat_module.generate_dm_reply(
+                    "42",
+                    "How are you?",
+                    load_history=fake_load_history,
+                    save_message=fake_save_message,
+                    clear_history=fake_clear_history,
+                    completion_fn=fake_completion,
+                    max_history=5,
+                )
+            )
+
+        self.assertEqual(reply, "Doing great!")
+        self.assertEqual(
+            captured_messages,
+            [
+                {"role": "system", "content": "Be brief."},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hey"},
+                {"role": "user", "content": "How are you?"},
+            ],
+        )
+        self.assertEqual(
+            saved,
+            [
+                ("42", "user", "How are you?"),
+                ("42", "assistant", "Doing great!"),
+            ],
+        )
+
+    def test_generate_dm_reply_does_not_persist_on_llm_error(self):
+        saved = []
+
+        async def fake_load_history(_uid, _limit):
+            return []
+
+        async def fake_save_message(uid, role, content):
+            saved.append((uid, role, content))
+
+        async def fake_clear_history(_uid):
+            pass
+
+        async def fake_completion(_messages):
+            raise llm_chat_module.LLMChatError("offline")
+
+        with self.assertRaises(llm_chat_module.LLMChatError):
+            asyncio.run(
+                llm_chat_module.generate_dm_reply(
+                    "42",
+                    "Hello?",
+                    load_history=fake_load_history,
+                    save_message=fake_save_message,
+                    clear_history=fake_clear_history,
+                    completion_fn=fake_completion,
+                )
+            )
+        self.assertEqual(saved, [])
+
+    def test_generate_dm_reply_reset_command_clears_history(self):
+        cleared = []
+
+        async def fake_load_history(_uid, _limit):
+            raise AssertionError("load_history should not be called on reset")
+
+        async def fake_save_message(_uid, _role, _content):
+            raise AssertionError("save_message should not be called on reset")
+
+        async def fake_clear_history(uid):
+            cleared.append(uid)
+
+        reply = asyncio.run(
+            llm_chat_module.generate_dm_reply(
+                "42",
+                "!reset",
+                load_history=fake_load_history,
+                save_message=fake_save_message,
+                clear_history=fake_clear_history,
+            )
+        )
+        self.assertEqual(cleared, ["42"])
+        self.assertIn("Cleared", reply)
+
+    def test_handleMessage_routes_allowlisted_dm_to_llm_and_blocks_others(self):
+        import main
+
+        allowed_msg = _FakeMessage("Hey TikBot")
+        allowed_msg.channel = _FakeDMChannel()
+        allowed_msg.author = _FakeAuthor(user_id=111)
+
+        denied_msg = _FakeMessage("Hey TikBot")
+        denied_msg.channel = _FakeDMChannel()
+        denied_msg.author = _FakeAuthor(user_id=999)
+
+        audio_msg = _FakeMessage("🎵 https://www.tiktok.com/@test/video/123")
+        audio_msg.channel = _FakeDMChannel()
+        audio_msg.author = _FakeAuthor(user_id=111)
+
+        env = {
+            "TIKBOT_LLM_BASE_URL": "http://100.117.113.116:11434/v1",
+            "TIKBOT_LLM_MODEL": "gemma3:12b",
+            "TIKBOT_DM_ALLOWED_USERS": "111",
+        }
+        with mock.patch.dict(os.environ, env, clear=False), \
+             mock.patch.object(main.discord, "DMChannel", _FakeDMChannel), \
+             mock.patch("main.getRecentDmMessages", return_value=[]), \
+             mock.patch("main.saveDmMessage") as mock_save_dm, \
+             mock.patch("llm_chat.request_chat_completion", new=mock.AsyncMock(return_value="Hey back!")), \
+             mock.patch("main.handle_audio_conversion", new=mock.AsyncMock()) as mock_audio:
+            asyncio.run(main.handleMessage(allowed_msg))
+            asyncio.run(main.handleMessage(denied_msg))
+            asyncio.run(main.handleMessage(audio_msg))
+
+        self.assertEqual(allowed_msg.channel.typing_entered, 1)
+        self.assertEqual([m["content"] for m in allowed_msg.channel.sent], ["Hey back!"])
+        self.assertEqual(mock_save_dm.call_count, 2)
+        self.assertEqual([m["content"] for m in denied_msg.author.sent], ["👋"])
+        mock_audio.assert_awaited_once_with(audio_msg, " https://www.tiktok.com/@test/video/123")
 
 
 class TestTikTokPlaywrightFallback(unittest.TestCase):

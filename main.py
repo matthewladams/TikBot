@@ -10,7 +10,19 @@ from dotenv import load_dotenv
 from downloader import download, download_with_retries
 from compressionMessages import getCompressionMessage
 from validator import extractUrl, isSupportedUrl
-from dbInteraction import savePost, doesPostExist
+from dbInteraction import (
+    clearDmMessages,
+    doesPostExist,
+    getRecentDmMessages,
+    saveDmMessage,
+    savePost,
+)
+from llm_chat import (
+    LLMChatError,
+    generate_dm_reply,
+    is_dm_chat_allowed,
+    split_discord_message,
+)
 from concurrent.futures import ThreadPoolExecutor
 from version import get_status_text, get_version_label
 
@@ -327,6 +339,53 @@ async def send_compressed_video(message, fileName, duration, file_size_limit, do
         )
         raise
 
+async def handle_dm_chat(message):
+    """Handles allowlisted LLM chat requests in DMs."""
+    user_id = str(message.author.id)
+
+    async def load_history(uid, limit):
+        try:
+            return await run_blocking(getRecentDmMessages, uid, limit)
+        except Exception as e:
+            logger.warning("Failed to load DM chat history for %s: %s", uid, e)
+            return []
+
+    async def save_message(uid, role, content):
+        try:
+            await run_blocking(saveDmMessage, uid, role, content)
+        except Exception as e:
+            logger.warning("Failed to save DM chat message for %s: %s", uid, e)
+
+    async def clear_history(uid):
+        try:
+            await run_blocking(clearDmMessages, uid)
+        except Exception as e:
+            logger.warning("Failed to clear DM chat history for %s: %s", uid, e)
+            raise LLMChatError(
+                "Failed to clear your conversation history in the database."
+            ) from e
+
+    try:
+        async with message.channel.typing():
+            reply = await generate_dm_reply(
+                user_id,
+                message.content,
+                load_history=load_history,
+                save_message=save_message,
+                clear_history=clear_history,
+            )
+        for chunk in split_discord_message(reply):
+            await message.channel.send(chunk)
+    except LLMChatError as e:
+        await send_error_message(message.channel, str(e))
+    except Exception as e:
+        await send_error_message(
+            message.channel,
+            "Something unexpected happened while generating a reply.",
+            e,
+        )
+
+
 async def handleMessage(message):
     """Main message handler with comprehensive error handling"""
     try:
@@ -338,6 +397,8 @@ async def handleMessage(message):
             if message.content.startswith('🎵'):
                 url = message.content.replace('🎵', '')
                 await handle_audio_conversion(message, url)
+            elif is_dm_chat_allowed(getattr(message.author, 'id', None)):
+                await handle_dm_chat(message)
             else:
                 await message.author.send('👋')
             return
