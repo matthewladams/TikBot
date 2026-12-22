@@ -27,6 +27,13 @@ _META_MEDIA_RE = re.compile(
     r'<meta[^>]+(?:property|name)=["\'](?:og:video(?::secure_url)?|twitter:player:stream)["\'][^>]+content=["\'](?P<url>[^"\']+)["\']',
     re.IGNORECASE,
 )
+# web_embedded mostly exposes muxed HLS streams (no exact filesize) plus 360p format 18,
+# so start with a <=720p H.264 selector (landscape or portrait) that avoids 403-prone format 18 first.
+_YOUTUBE_WEB_EMBEDDED_FORMATS = [
+    'b[vcodec^=avc1][height<=1280][width<=1280][format_id!=18]/bv*[vcodec^=avc1][height<=1280][width<=1280]+ba[ext=m4a]/b[height<=1280][width<=1280]',
+    'bv*+ba/b',
+    'best',
+]
 
 class _YtdlpLogger:
     def __init__(self, base_logger: logging.Logger):
@@ -58,8 +65,8 @@ def _get_format_candidates(video_url: str) -> list[str]:
         # Prefer a higher-quality MP4/M4A pair that still fits under Discord's upload budget.
         candidates.append('bestvideo[ext=mp4][filesize<7M]+bestaudio[ext=m4a][filesize<1050K]/b[ext=mp4][filesize<8M]/best[filesize<8M]')
         # Longer videos have nothing under budget (and DASH sizes are often unknown), so fall back to a
-        # modest H.264 stream and let compression shrink it. Format 18 ('best') regularly 403s.
-        candidates.append('bv*[vcodec^=avc1][height<=720]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]')
+        # modest H.264 stream (<=720p landscape or portrait) and let compression shrink it. Format 18 ('best') regularly 403s.
+        candidates.append('bv*[vcodec^=avc1][height<=1280][width<=1280]+ba[ext=m4a]/bv*[height<=1280][width<=1280]+ba/b[height<=1280][width<=1280]')
         candidates.append('bv*+ba/b')
     elif 'tiktok.com' in lowered_url:
         candidates.append('best[filesize<8M][vcodec!=none]/worst[vcodec!=none]')
@@ -213,7 +220,11 @@ def _resolve_reddit_embed_media_urls(video_url: str) -> tuple[list[str], str | N
     return list(dict.fromkeys(candidates)), vreddit_id
 
 
-def _create_ydl_opts(format_selection: str, output_name: str | None = None) -> dict:
+def _create_ydl_opts(
+    format_selection: str,
+    output_name: str | None = None,
+    extractor_args: dict | None = None,
+) -> dict:
     """Create yt-dlp options for a download attempt."""
     opts: dict[str, object] = {
         'format': format_selection,
@@ -225,6 +236,8 @@ def _create_ydl_opts(format_selection: str, output_name: str | None = None) -> d
         'no_warnings': True,
         'logger': _YTDLP_LOGGER,
     }
+    if extractor_args:
+        opts['extractor_args'] = extractor_args
 
     # Preserve existing sorting preference where it makes sense.
     if format_selection.startswith('bestvideo['):
@@ -282,7 +295,13 @@ def _is_auth_error(error) -> bool:
     if not error:
         return False
     lowered = str(error).lower()
-    return 'authentication is required' in lowered or 'login required' in lowered or 'log in for access' in lowered
+    return (
+        'authentication is required' in lowered
+        or 'login required' in lowered
+        or 'log in for access' in lowered
+        or 'sign in to confirm' in lowered
+        or 'please sign in' in lowered
+    )
 
 
 def _attempt_download(
@@ -290,15 +309,18 @@ def _attempt_download(
     attempted_formats: list[str],
     label: str | None = None,
     output_name: str | None = None,
+    extractor_args: dict | None = None,
+    format_candidates: list[str] | None = None,
 ):
     result = None
     last_exception: Exception | None = None
     selected_format: str | None = None
 
-    for format_selection in _get_format_candidates(video_url):
+    candidates = format_candidates if format_candidates is not None else _get_format_candidates(video_url)
+    for format_selection in candidates:
         reported_format = f"{format_selection} ({label})" if label else format_selection
         attempted_formats.append(reported_format)
-        ydl_opts = _create_ydl_opts(format_selection, output_name)
+        ydl_opts = _create_ydl_opts(format_selection, output_name, extractor_args=extractor_args)
         logger.debug("Attempting download with format '%s' for url %s", format_selection, video_url)
 
         try:
@@ -437,6 +459,18 @@ def download(videoUrl: str, detect_repost: bool = True):
             result = None
             selected_format = None
             last_exception = last_exception or Exception("TikTok direct download produced no usable video")
+
+    if result is None and response['platform'] == 'youtube':
+        logger.info("Direct YouTube download failed; retrying with web_embedded player client")
+        result, selected_format, last_exception = _attempt_download(
+            videoUrl,
+            attempted_formats,
+            label='web-embedded',
+            extractor_args={'youtube': {'player_client': ['web_embedded']}},
+            format_candidates=_YOUTUBE_WEB_EMBEDDED_FORMATS,
+        )
+        if result is not None:
+            download_method = "yt-dlp-web-embedded"
 
     if result is None and response['platform'] == 'instagram':
         embed_media_url = _resolve_kkclip_embed_media_url(videoUrl)

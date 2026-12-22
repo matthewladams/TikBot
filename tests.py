@@ -697,7 +697,7 @@ class TestDownloaderFormatSelection(DownloaderTestCase):
             candidates,
             [
                 'bestvideo[ext=mp4][filesize<7M]+bestaudio[ext=m4a][filesize<1050K]/b[ext=mp4][filesize<8M]/best[filesize<8M]',
-                'bv*[vcodec^=avc1][height<=720]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]',
+                'bv*[vcodec^=avc1][height<=1280][width<=1280]+ba[ext=m4a]/bv*[height<=1280][width<=1280]+ba/b[height<=1280][width<=1280]',
                 'bv*+ba/b',
                 'best',
             ]
@@ -711,7 +711,7 @@ class TestDownloaderFormatSelection(DownloaderTestCase):
             candidates,
             [
                 'bestvideo[ext=mp4][filesize<7M]+bestaudio[ext=m4a][filesize<1050K]/b[ext=mp4][filesize<8M]/best[filesize<8M]',
-                'bv*[vcodec^=avc1][height<=720]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]',
+                'bv*[vcodec^=avc1][height<=1280][width<=1280]+ba[ext=m4a]/bv*[height<=1280][width<=1280]+ba/b[height<=1280][width<=1280]',
                 'bv*+ba/b',
                 'best',
             ]
@@ -925,6 +925,74 @@ class TestDownloaderFormatSelection(DownloaderTestCase):
     def test_create_opts_uses_output_name_when_given(self):
         opts = downloader_module._create_ydl_opts("best", "hka1k2rez2fh1")
         self.assertEqual(opts["outtmpl"], "hka1k2rez2fh1.%(ext)s")
+
+    def test_create_opts_sets_extractor_args_when_given(self):
+        extractor_args = {"youtube": {"player_client": ["web_embedded"]}}
+        opts = downloader_module._create_ydl_opts("best", extractor_args=extractor_args)
+        self.assertEqual(opts["extractor_args"], extractor_args)
+        self.assertNotIn("extractor_args", downloader_module._create_ydl_opts("best"))
+
+    def test_attempt_download_stops_on_youtube_bot_check_error(self):
+        bot_error = downloader_module.DownloadError(
+            "ERROR: [youtube] kS_m8nQKv8E: Sign in to confirm you\u2019re not a bot."
+        )
+        with mock.patch.object(downloader_module.yt_dlp, "YoutubeDL") as ydl_cls:
+            ydl_cls.return_value.__enter__.return_value.extract_info.side_effect = bot_error
+            attempted = []
+            result, _, last_exception = downloader_module._attempt_download(
+                "https://youtube.com/shorts/kS_m8nQKv8E", attempted
+            )
+        self.assertIsNone(result)
+        self.assertIs(last_exception, bot_error)
+        self.assertEqual(len(attempted), 1)
+
+    def test_youtube_download_falls_back_to_web_embedded(self):
+        bot_error = downloader_module.DownloadError(
+            "ERROR: [youtube] kS_m8nQKv8E: Sign in to confirm you\u2019re not a bot."
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            filepath = os.path.join(tmp, "kS_m8nQKv8E.mp4")
+            with open(filepath, "wb") as fp:
+                fp.write(b"x")
+            video = {
+                "id": "kS_m8nQKv8E",
+                "duration": 8,
+                "ext": "mp4",
+                "requested_downloads": [{"filepath": filepath}],
+            }
+            selected_fmt = f"{downloader_module._YOUTUBE_WEB_EMBEDDED_FORMATS[0]} (web-embedded)"
+            attempts = [(None, None, bot_error), (video, selected_fmt, None)]
+            with mock.patch("downloader._attempt_download", side_effect=attempts) as mock_attempt:
+                response = downloader_module.download("https://youtube.com/shorts/kS_m8nQKv8E")
+
+        self.assertEqual(response["fileName"], filepath)
+        self.assertEqual(response["videoId"], "kS_m8nQKv8E")
+        self.assertEqual(response["duration"], 8)
+        self.assertEqual(response["selectedFormat"], selected_fmt)
+        self.assertIsNone(response["lastError"])
+        self.assertEqual(mock_attempt.call_count, 2)
+        self.assertEqual(
+            mock_attempt.call_args_list[1].kwargs["extractor_args"],
+            {"youtube": {"player_client": ["web_embedded"]}},
+        )
+        self.assertEqual(
+            mock_attempt.call_args_list[1].kwargs["format_candidates"],
+            downloader_module._YOUTUBE_WEB_EMBEDDED_FORMATS,
+        )
+
+    def test_download_with_retries_skips_retry_on_youtube_bot_check(self):
+        response = {
+            "messages": "Error: Download Failed",
+            "lastError": "ERROR: [youtube] kS_m8nQKv8E: Sign in to confirm you\u2019re not a bot.",
+        }
+        on_retry = mock.Mock()
+        with mock.patch.object(downloader_module, "download", return_value=response) as fake_download:
+            result = downloader_module.download_with_retries(
+                "https://youtube.com/shorts/kS_m8nQKv8E", on_retry=on_retry
+            )
+        self.assertIs(result, response)
+        fake_download.assert_called_once()
+        on_retry.assert_not_called()
 
     def test_downloaded_file_has_video_uses_requested_formats(self):
         self.assertTrue(
