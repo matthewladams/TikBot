@@ -20,8 +20,9 @@ from dbInteraction import (
 from llm_chat import (
     LLMChatError,
     generate_dm_reply,
-    is_dm_chat_allowed,
+    is_chat_allowed,
     split_discord_message,
+    strip_bot_mention,
 )
 from concurrent.futures import ThreadPoolExecutor
 from version import get_status_text, get_version_label
@@ -339,43 +340,81 @@ async def send_compressed_video(message, fileName, duration, file_size_limit, do
         )
         raise
 
-async def handle_dm_chat(message):
-    """Handles allowlisted LLM chat requests in DMs."""
-    user_id = str(message.author.id)
+def _is_bot_mentioned(message):
+    bot_user = client.user
+    if bot_user is None:
+        return False
+    mentions = getattr(message, 'mentions', None) or []
+    return any(getattr(user, 'id', None) == getattr(bot_user, 'id', None) for user in mentions)
 
-    async def load_history(uid, limit):
+
+async def handle_llm_chat(message, *, prompt_text=None, is_dm=True):
+    """Handles LLM chat requests in DMs and server @mentions."""
+    if is_dm:
+        conversation_key = str(message.author.id)
+        author_label = None
+        content = message.content if prompt_text is None else prompt_text
+    else:
+        channel_id = getattr(message.channel, 'id', None)
+        conversation_key = f"channel:{channel_id}" if channel_id is not None else f"user:{message.author.id}"
+        author_label = getattr(message.author, 'display_name', None) or getattr(message.author, 'name', None)
+        content = (
+            strip_bot_mention(message.content, getattr(client.user, 'id', None))
+            if prompt_text is None
+            else prompt_text
+        )
+
+    async def load_history(conv_key, limit):
         try:
-            return await run_blocking(getRecentDmMessages, uid, limit)
+            return await run_blocking(getRecentDmMessages, conv_key, limit)
         except Exception as e:
-            logger.warning("Failed to load DM chat history for %s: %s", uid, e)
+            logger.warning("Failed to load chat history for %s: %s", conv_key, e)
             return []
 
-    async def save_message(uid, role, content):
+    async def save_message(conv_key, role, msg_content):
         try:
-            await run_blocking(saveDmMessage, uid, role, content)
+            await run_blocking(saveDmMessage, conv_key, role, msg_content)
         except Exception as e:
-            logger.warning("Failed to save DM chat message for %s: %s", uid, e)
+            logger.warning("Failed to save chat message for %s: %s", conv_key, e)
 
-    async def clear_history(uid):
+    async def clear_history(conv_key):
         try:
-            await run_blocking(clearDmMessages, uid)
+            await run_blocking(clearDmMessages, conv_key)
         except Exception as e:
-            logger.warning("Failed to clear DM chat history for %s: %s", uid, e)
+            logger.warning("Failed to clear chat history for %s: %s", conv_key, e)
             raise LLMChatError(
                 "Failed to clear your conversation history in the database."
             ) from e
 
     try:
-        async with message.channel.typing():
+        typing_cm = message.channel.typing() if hasattr(message.channel, 'typing') else None
+        if typing_cm is not None:
+            async with typing_cm:
+                reply = await generate_dm_reply(
+                    conversation_key,
+                    content,
+                    load_history=load_history,
+                    save_message=save_message,
+                    clear_history=clear_history,
+                    author_label=author_label,
+                )
+        else:
             reply = await generate_dm_reply(
-                user_id,
-                message.content,
+                conversation_key,
+                content,
                 load_history=load_history,
                 save_message=save_message,
                 clear_history=clear_history,
+                author_label=author_label,
             )
-        for chunk in split_discord_message(reply):
-            await message.channel.send(chunk)
+
+        no_mentions = discord.AllowedMentions.none()
+        for idx, chunk in enumerate(split_discord_message(reply)):
+            send_kwargs = {"allowed_mentions": no_mentions}
+            if not is_dm and idx == 0:
+                send_kwargs["reference"] = message
+                send_kwargs["mention_author"] = False
+            await message.channel.send(chunk, **send_kwargs)
     except LLMChatError as e:
         await send_error_message(message.channel, str(e))
     except Exception as e:
@@ -386,10 +425,14 @@ async def handle_dm_chat(message):
         )
 
 
+async def handle_dm_chat(message):
+    await handle_llm_chat(message, is_dm=True)
+
+
 async def handleMessage(message):
     """Main message handler with comprehensive error handling"""
     try:
-        if message.author == client.user:
+        if message.author == client.user or getattr(message.author, 'bot', False):
             return
 
         # Handle DM messages
@@ -397,10 +440,15 @@ async def handleMessage(message):
             if message.content.startswith('🎵'):
                 url = message.content.replace('🎵', '')
                 await handle_audio_conversion(message, url)
-            elif is_dm_chat_allowed(getattr(message.author, 'id', None)):
-                await handle_dm_chat(message)
+            elif is_chat_allowed(getattr(message.author, 'id', None)):
+                await handle_llm_chat(message, is_dm=True)
             else:
                 await message.author.send('👋')
+            return
+
+        # Handle @TikBot mentions in any server channel
+        if _is_bot_mentioned(message) and is_chat_allowed(getattr(message.author, 'id', None)):
+            await handle_llm_chat(message, is_dm=False)
             return
 
         # Only process messages in TikTok channels

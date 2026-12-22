@@ -81,20 +81,20 @@ For example to only post Twitter videos and have the bot not show anything for t
 
 Note that this will also suppress any other messages (aside from repost detection) for these domains as well. Errors will still be logged to the console however.
 
-### DM Chat (Local LLM)
-TikBot can hold allowlisted DM conversations backed by any OpenAI-compatible `/v1/chat/completions` server (such as Ollama running on a LAN or Tailscale host). Conversation history is persisted in Postgres in the `dm_messages` table (auto-created on first use; see `maintenance/create_dm_messages_table.sql`).
+### Chat (Local LLM — DMs & `@TikBot` Mentions)
+TikBot can hold conversations in DMs and whenever someone `@mentions` it in a server channel, backed by any OpenAI-compatible `/v1/chat/completions` server (such as Ollama running on a LAN or Tailscale host). Conversation history is persisted in Postgres in the `dm_messages` table (auto-created on first use; see `maintenance/create_dm_messages_table.sql`), scoped per user in DMs and per channel for server mentions.
 
 Configure these environment variables:
 - `TIKBOT_LLM_BASE_URL`: Base URL for the OpenAI-compatible API (e.g. `http://100.x.y.z:11434/v1`).
-- `TIKBOT_LLM_MODEL`: Model name to request (e.g. `qwen3:8b`, `gemma3:12b`, or `llama3.1:8b`).
-- `TIKBOT_DM_ALLOWED_USERS`: Comma- or space-separated Discord numeric user IDs allowed to chat with the bot in DMs (fail-closed if empty).
+- `TIKBOT_LLM_MODEL`: Model name to request (e.g. `qwen3.5:9b`, `gemma4:12b`, or `mistral-nemo:12b`).
+- `TIKBOT_DM_ALLOWED_USERS` (optional): Comma- or space-separated Discord numeric user IDs to restrict chat access. When unset or empty, anyone can DM or `@mention` the bot.
 - `TIKBOT_LLM_SYSTEM_PROMPT` (optional): System prompt defining the bot's persona (supports `{current_date}` placeholder).
-- `TIKBOT_LLM_REASONING_EFFORT` (optional): Forwarded as `reasoning_effort` in `/chat/completions` (e.g. `none` to disable thinking on models like `gemma4:12b`).
-- `TIKBOT_LLM_MAX_HISTORY` (optional): Number of previous DM messages loaded from Postgres per turn (default `20`).
+- `TIKBOT_LLM_REASONING_EFFORT` (optional): Forwarded as `reasoning_effort` in `/chat/completions` (e.g. `none` to disable thinking on models like `qwen3.5:9b` or `gemma4:12b`).
+- `TIKBOT_LLM_MAX_HISTORY` (optional): Number of previous messages loaded from Postgres per turn (default `20`).
 - `TIKBOT_LLM_TIMEOUT` (optional): Request timeout in seconds (default `60`).
 - `TIKBOT_LLM_API_KEY` (optional): Bearer token sent in the `Authorization` header if your endpoint requires auth.
 
-Allowlisted users can send `!reset` (or `!clear`) in DMs to wipe their saved conversation history. DMs starting with `🎵` continue to convert links to MP3.
+Send `!reset` (or `!clear`) in a DM or `@TikBot !reset` in a channel to wipe saved conversation history. DMs starting with `🎵` continue to convert links to MP3.
 
  # Notes
  Not recommended to be available as a public bot due to the bandwidth and processing requirements of downloading and encoding videos.

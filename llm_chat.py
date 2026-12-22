@@ -75,10 +75,24 @@ def is_dm_chat_configured():
     return bool(get_llm_base_url() and get_llm_model())
 
 
-def is_dm_chat_allowed(user_id):
+def is_chat_allowed(user_id):
     if user_id is None or not is_dm_chat_configured():
         return False
-    return str(user_id) in get_allowed_dm_user_ids()
+    allowed = get_allowed_dm_user_ids()
+    if not allowed or "*" in allowed:
+        return True
+    return str(user_id) in allowed
+
+
+def is_dm_chat_allowed(user_id):
+    return is_chat_allowed(user_id)
+
+
+def strip_bot_mention(text, bot_user_id):
+    cleaned = text or ""
+    if bot_user_id is not None:
+        cleaned = re.sub(rf"<@!?{re.escape(str(bot_user_id))}>", "", cleaned)
+    return cleaned.strip()
 
 
 def is_reset_command(text):
@@ -239,7 +253,7 @@ def split_discord_message(text, limit=DISCORD_MESSAGE_LIMIT):
 
 
 async def generate_dm_reply(
-    user_id,
+    conversation_key,
     prompt,
     *,
     load_history,
@@ -247,6 +261,7 @@ async def generate_dm_reply(
     clear_history,
     completion_fn=None,
     max_history=None,
+    author_label=None,
 ):
     text = (prompt or "").strip()
     if not text:
@@ -258,15 +273,18 @@ async def generate_dm_reply(
     history_limit = get_llm_max_history() if max_history is None else max_history
     complete = request_chat_completion if completion_fn is None else completion_fn
 
-    async with get_user_lock(user_id):
+    async with get_user_lock(conversation_key):
         if is_reset_command(text):
-            await clear_history(user_id)
-            return "🧹 Cleared your DM conversation history."
+            await clear_history(conversation_key)
+            return "🧹 Cleared conversation history."
 
-        history = await load_history(user_id, history_limit)
-        messages = build_chat_messages(history, text)
+        stored_user_message = (
+            f"{author_label}: {text}" if author_label else text
+        )
+        history = await load_history(conversation_key, history_limit)
+        messages = build_chat_messages(history, stored_user_message)
         reply = await complete(messages)
 
-        await save_message(user_id, "user", text)
-        await save_message(user_id, "assistant", reply)
+        await save_message(conversation_key, "user", stored_user_message)
+        await save_message(conversation_key, "assistant", reply)
         return reply

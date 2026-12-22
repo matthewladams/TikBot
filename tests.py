@@ -97,15 +97,20 @@ class DownloaderTestCase(unittest.TestCase):
 
 
 class _FakeChannel:
-    def __init__(self, name="tik-tok-test"):
+    def __init__(self, name="tik-tok-test", channel_id=555):
         self.sent = []
         self.name = name
+        self.id = channel_id
+        self.typing_entered = 0
 
     async def send(self, content=None, **kwargs):
         file = kwargs.get("file")
-        self.sent.append({"content": content, "file": file})
+        self.sent.append({"content": content, "file": file, "kwargs": kwargs})
         if file and hasattr(file, "close"):
             file.close()
+
+    def typing(self):
+        return _FakeTyping(self)
 
     async def fetch_message(self, _message_id):
         return None
@@ -157,6 +162,7 @@ class _FakeMessage:
         self.author = _FakeAuthor()
         self.id = 1
         self.content = content
+        self.mentions = []
 
 
 class TestMessageHandling(unittest.TestCase):
@@ -1010,9 +1016,20 @@ class TestDbInteraction(unittest.TestCase):
 
 class TestDmLlmChat(unittest.TestCase):
 
-    def test_allowlist_is_fail_closed_and_parses_multiple_separators(self):
+    def test_chat_is_open_by_default_and_honors_optional_allowlist(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertFalse(llm_chat_module.is_dm_chat_allowed(123))
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "TIKBOT_LLM_BASE_URL": "http://100.117.113.116:11434/v1",
+                "TIKBOT_LLM_MODEL": "qwen3.5:9b",
+            },
+            clear=True,
+        ):
+            self.assertTrue(llm_chat_module.is_chat_allowed(123))
+            self.assertTrue(llm_chat_module.is_chat_allowed(999))
 
         with mock.patch.dict(
             os.environ,
@@ -1027,6 +1044,16 @@ class TestDmLlmChat(unittest.TestCase):
             self.assertTrue(llm_chat_module.is_dm_chat_allowed("222"))
             self.assertTrue(llm_chat_module.is_dm_chat_allowed(333))
             self.assertFalse(llm_chat_module.is_dm_chat_allowed(999))
+
+    def test_strip_bot_mention_removes_both_mention_formats(self):
+        self.assertEqual(
+            llm_chat_module.strip_bot_mention("<@12345> hey there", 12345),
+            "hey there",
+        )
+        self.assertEqual(
+            llm_chat_module.strip_bot_mention("yo <@!12345> what up", "12345"),
+            "yo  what up",
+        )
 
     def test_split_discord_message_respects_limit(self):
         text = ("hello world " * 250).strip()
@@ -1193,6 +1220,51 @@ class TestDmLlmChat(unittest.TestCase):
         self.assertEqual(mock_save_dm.call_count, 2)
         self.assertEqual([m["content"] for m in denied_msg.author.sent], ["👋"])
         mock_audio.assert_awaited_once_with(audio_msg, " https://www.tiktok.com/@test/video/123")
+
+    def test_handleMessage_replies_to_server_mentions_and_open_dms_without_allowlist(self):
+        import main
+
+        bot_user = _FakeAuthor(name="TikBot", user_id=777)
+
+        mention_msg = _FakeMessage("<@777> whats up")
+        mention_msg.channel = _FakeChannel(name="general", channel_id=888)
+        mention_msg.author = _FakeAuthor(name="alice", user_id=222)
+        mention_msg.mentions = [bot_user]
+
+        bot_mention_msg = _FakeMessage("<@777> ignore me")
+        bot_mention_msg.channel = _FakeChannel(name="general", channel_id=888)
+        bot_mention_msg.author = _FakeAuthor(name="OtherBot", user_id=333)
+        bot_mention_msg.author.bot = True
+        bot_mention_msg.mentions = [bot_user]
+
+        open_dm = _FakeMessage("anyone can dm now")
+        open_dm.channel = _FakeDMChannel()
+        open_dm.author = _FakeAuthor(name="bob", user_id=444)
+
+        env = {
+            "TIKBOT_LLM_BASE_URL": "http://100.117.113.116:11434/v1",
+            "TIKBOT_LLM_MODEL": "qwen3.5:9b",
+            "TIKBOT_DM_ALLOWED_USERS": "",
+        }
+        with mock.patch.dict(os.environ, env, clear=False), \
+             mock.patch.object(main.discord, "DMChannel", _FakeDMChannel), \
+             mock.patch.object(type(main.client), "user", new_callable=mock.PropertyMock, return_value=bot_user), \
+             mock.patch("main.getRecentDmMessages", return_value=[]), \
+             mock.patch("main.saveDmMessage") as mock_save_dm, \
+             mock.patch("llm_chat.request_chat_completion", new=mock.AsyncMock(return_value="yo")) as mock_llm:
+            asyncio.run(main.handleMessage(mention_msg))
+            asyncio.run(main.handleMessage(bot_mention_msg))
+            asyncio.run(main.handleMessage(open_dm))
+
+        self.assertEqual(mention_msg.channel.typing_entered, 1)
+        self.assertEqual([m["content"] for m in mention_msg.channel.sent], ["yo"])
+        self.assertIs(mention_msg.channel.sent[0]["kwargs"].get("reference"), mention_msg)
+        self.assertEqual(bot_mention_msg.channel.sent, [])
+        self.assertEqual([m["content"] for m in open_dm.channel.sent], ["yo"])
+        self.assertEqual(mock_llm.await_count, 2)
+        mock_save_dm.assert_any_call("channel:888", "user", "alice: whats up")
+        mock_save_dm.assert_any_call("channel:888", "assistant", "yo")
+        mock_save_dm.assert_any_call("444", "user", "anyone can dm now")
 
 
 class TestTikTokPlaywrightFallback(unittest.TestCase):
