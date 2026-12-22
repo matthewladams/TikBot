@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime
 import logging
 import os
 import re
@@ -34,6 +35,10 @@ def get_llm_model():
 
 def get_llm_api_key():
     return os.getenv("TIKBOT_LLM_API_KEY", "").strip()
+
+
+def get_llm_reasoning_effort():
+    return os.getenv("TIKBOT_LLM_REASONING_EFFORT", "").strip()
 
 
 def get_llm_system_prompt():
@@ -93,6 +98,8 @@ def get_user_lock(user_id):
 
 def build_chat_messages(history, user_message, system_prompt=None):
     prompt = get_llm_system_prompt() if system_prompt is None else system_prompt.strip()
+    if prompt and "{current_date}" in prompt:
+        prompt = prompt.replace("{current_date}", datetime.now().strftime("%B %d, %Y"))
     messages = []
     if prompt:
         messages.append({"role": "system", "content": prompt})
@@ -135,12 +142,18 @@ async def request_chat_completion(
     model=None,
     api_key=None,
     timeout_seconds=None,
+    reasoning_effort=None,
 ):
     resolved_base_url = get_llm_base_url() if base_url is None else base_url
     resolved_model = get_llm_model() if model is None else model
     resolved_api_key = get_llm_api_key() if api_key is None else api_key
     resolved_timeout = (
         get_llm_timeout_seconds() if timeout_seconds is None else timeout_seconds
+    )
+    resolved_reasoning_effort = (
+        get_llm_reasoning_effort()
+        if reasoning_effort is None
+        else reasoning_effort.strip()
     )
 
     if not resolved_base_url or not resolved_model:
@@ -156,6 +169,8 @@ async def request_chat_completion(
         "messages": messages,
         "stream": False,
     }
+    if resolved_reasoning_effort:
+        payload["reasoning_effort"] = resolved_reasoning_effort
 
     timeout = aiohttp.ClientTimeout(total=resolved_timeout)
     try:

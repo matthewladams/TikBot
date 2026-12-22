@@ -88,7 +88,8 @@ Configure these environment variables:
 - `TIKBOT_LLM_BASE_URL`: Base URL for the OpenAI-compatible API (e.g. `http://100.x.y.z:11434/v1`).
 - `TIKBOT_LLM_MODEL`: Model name to request (e.g. `qwen3:8b`, `gemma3:12b`, or `llama3.1:8b`).
 - `TIKBOT_DM_ALLOWED_USERS`: Comma- or space-separated Discord numeric user IDs allowed to chat with the bot in DMs (fail-closed if empty).
-- `TIKBOT_LLM_SYSTEM_PROMPT` (optional): System prompt defining the bot's persona.
+- `TIKBOT_LLM_SYSTEM_PROMPT` (optional): System prompt defining the bot's persona (supports `{current_date}` placeholder).
+- `TIKBOT_LLM_REASONING_EFFORT` (optional): Forwarded as `reasoning_effort` in `/chat/completions` (e.g. `none` to disable thinking on models like `gemma4:12b`).
 - `TIKBOT_LLM_MAX_HISTORY` (optional): Number of previous DM messages loaded from Postgres per turn (default `20`).
 - `TIKBOT_LLM_TIMEOUT` (optional): Request timeout in seconds (default `60`).
 - `TIKBOT_LLM_API_KEY` (optional): Bearer token sent in the `Authorization` header if your endpoint requires auth.

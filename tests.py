@@ -1039,6 +1039,19 @@ class TestDmLlmChat(unittest.TestCase):
         raw = "<think>internal thoughts</think>\n\nHello there!"
         self.assertEqual(llm_chat_module._strip_reasoning_blocks(raw), "Hello there!")
 
+    def test_build_chat_messages_expands_current_date_placeholder(self):
+        msgs = llm_chat_module.build_chat_messages(
+            [],
+            "hi",
+            system_prompt="Today is {current_date}. Be brief.",
+        )
+        self.assertNotIn("{current_date}", msgs[0]["content"])
+        self.assertTrue(msgs[0]["content"].startswith("Today is "))
+
+    def test_get_llm_reasoning_effort_reads_env(self):
+        with mock.patch.dict(os.environ, {"TIKBOT_LLM_REASONING_EFFORT": " none "}, clear=True):
+            self.assertEqual(llm_chat_module.get_llm_reasoning_effort(), "none")
+
     def test_generate_dm_reply_loads_history_and_persists_turns(self):
         saved = []
         captured_messages = []
