@@ -8,19 +8,22 @@ import asyncio
 import logging
 from dotenv import load_dotenv 
 from downloader import download, download_with_retries
-from compressionMessages import getCompressionMessage
+from compressionMessages import getCompressionMessage, messages as COMPRESSION_MESSAGE_EXAMPLES
 from validator import extractUrl, isSupportedUrl
 from dbInteraction import (
     clearDmMessages,
     doesPostExist,
     getRecentDmMessages,
+    getUserPostStats,
     saveDmMessage,
     savePost,
 )
 from llm_chat import (
     LLMChatError,
+    generate_compression_message,
     generate_dm_reply,
     is_chat_allowed,
+    is_llm_compression_messages_enabled,
     split_discord_message,
     strip_bot_mention,
 )
@@ -196,7 +199,15 @@ async def process_video(message, fileName, duration, file_size_limit, downloadRe
         if fileSize < file_size_limit and not isUnsupportedCodec:
             await send_original_video(message, fileName, downloadResponse)
         else:
-            await send_compressed_video(message, fileName, duration, file_size_limit, downloadResponse, isUnsupportedCodec)
+            await send_compressed_video(
+                message,
+                fileName,
+                duration,
+                file_size_limit,
+                downloadResponse,
+                isUnsupportedCodec,
+                file_size=fileSize,
+            )
             
     except Exception as e:
         await send_error_message(
@@ -229,12 +240,59 @@ async def send_original_video(message, fileName, downloadResponse):
         )
         raise
 
-async def send_compressed_video(message, fileName, duration, file_size_limit, downloadResponse, isUnsupportedCodec):
-    """Compresses and sends the video file"""
+async def _send_llm_compression_notice(
+    message,
+    *,
+    file_size,
+    file_size_limit,
+    duration,
+    downloadResponse,
+):
+    user_stats = None
+    author_username = getattr(message.author, 'name', None)
+    if author_username:
+        try:
+            user_stats = await run_blocking(getUserPostStats, author_username)
+        except Exception as e:
+            logger.warning("Failed to load post stats for %s: %s", author_username, e)
+
+    author_display = (
+        getattr(message.author, 'display_name', None)
+        or author_username
+    )
     try:
-        if not isUnsupportedCodec:
-            await message.channel.send(getCompressionMessage(), delete_after=180)
-        
+        notice_text = await generate_compression_message(
+            file_size_bytes=file_size,
+            file_size_limit=file_size_limit,
+            duration_seconds=duration,
+            platform=downloadResponse.get('platform') if isinstance(downloadResponse, dict) else None,
+            author_name=author_display,
+            user_stats=user_stats,
+            sample_messages=COMPRESSION_MESSAGE_EXAMPLES,
+        )
+    except Exception as e:
+        logger.warning("Falling back to static compression message: %s", e)
+        notice_text = getCompressionMessage()
+
+    await message.channel.send(
+        notice_text,
+        delete_after=180,
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
+async def send_compressed_video(
+    message,
+    fileName,
+    duration,
+    file_size_limit,
+    downloadResponse,
+    isUnsupportedCodec,
+    file_size=None,
+):
+    """Compresses and sends the video file"""
+    notice_task = None
+    try:
         logger.info("Duration = %s", duration)
         if not duration:
             try:
@@ -249,6 +307,26 @@ async def send_compressed_video(message, fileName, duration, file_size_limit, do
                 logger.info("Resolved duration via ffprobe: %s", duration)
             except Exception as e:
                 logger.warning("Failed to probe duration for %s: %s", fileName, e)
+        if file_size is None:
+            try:
+                file_size = await run_blocking(lambda: os.stat(fileName).st_size)
+            except Exception:
+                file_size = None
+
+        if not isUnsupportedCodec:
+            if is_llm_compression_messages_enabled():
+                notice_task = asyncio.create_task(
+                    _send_llm_compression_notice(
+                        message,
+                        file_size=file_size,
+                        file_size_limit=file_size_limit,
+                        duration=duration,
+                        downloadResponse=downloadResponse,
+                    )
+                )
+            else:
+                await message.channel.send(getCompressionMessage(), delete_after=180)
+
         calcResult = calculateBitrate(duration)
         compressed_filename = get_compressed_filename(fileName)
 
@@ -273,7 +351,20 @@ async def send_compressed_video(message, fileName, duration, file_size_limit, do
             if calcResult.maxDuration:
                 output_kwargs['t'] = calcResult.maxDuration
 
-            await run_blocking(_transcode_video, fileName, compressed_filename, output_kwargs)
+            try:
+                await run_blocking(_transcode_video, fileName, compressed_filename, output_kwargs)
+            finally:
+                if notice_task is not None and not notice_task.done():
+                    notice_task.cancel()
+                    try:
+                        await notice_task
+                    except asyncio.CancelledError:
+                        pass
+                elif notice_task is not None:
+                    try:
+                        await notice_task
+                    except Exception as e:
+                        logger.warning("Background compression notice failed: %s", e)
             
             # Check file size after compression
             compressed_file_size = await run_blocking(lambda: os.stat(compressed_filename).st_size)

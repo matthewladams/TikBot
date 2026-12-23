@@ -92,6 +92,8 @@ Configure these environment variables:
 - `TIKBOT_LLM_REASONING_EFFORT` (optional): Forwarded as `reasoning_effort` in `/chat/completions` (e.g. `none` to disable thinking on models like `qwen3.5:9b` or `gemma4:12b`).
 - `TIKBOT_LLM_MAX_HISTORY` (optional): Number of previous messages loaded from Postgres per turn (default `20`).
 - `TIKBOT_LLM_TIMEOUT` (optional): Request timeout in seconds (default `60`).
+- `TIKBOT_LLM_COMPRESSION_MESSAGES` (optional): Generate custom LLM compression notices concurrently with `ffmpeg` using video size/platform and recent Postgres post stats for the poster (defaults to `true` whenever LLM is configured; falls back to `compressionMessages.py` on error/timeout).
+- `TIKBOT_LLM_COMPRESSION_TIMEOUT` (optional): Timeout in seconds for LLM compression notices (default `15`).
 - `TIKBOT_LLM_API_KEY` (optional): Bearer token sent in the `Authorization` header if your endpoint requires auth.
 
 Send `!reset` (or `!clear`) in a DM or `@TikBot !reset` in a channel to wipe saved conversation history. DMs starting with `🎵` continue to convert links to MP3.

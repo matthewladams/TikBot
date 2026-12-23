@@ -1081,6 +1081,14 @@ class TestDbInteraction(unittest.TestCase):
             self.assertEqual(db_module.getRecentDmMessages("123", limit=0), [])
         cursor.execute.assert_not_called()
 
+    def test_get_user_post_stats_returns_recent_and_total_counts(self):
+        connection, cursor = self._mock_connection(fetch_result=(5, 28, 5456))
+        with mock.patch.object(db_module, "conn", connection):
+            stats = db_module.getUserPostStats("matt.a.")
+        self.assertEqual(stats, {"last_24h": 5, "last_7d": 28, "all_time": 5456})
+        self.assertIn("INTERVAL '24 hours'", cursor.execute.call_args.args[0])
+        self.assertEqual(cursor.execute.call_args.args[1], ("matt.a.",))
+
 
 class TestDmLlmChat(unittest.TestCase):
 
@@ -1333,6 +1341,126 @@ class TestDmLlmChat(unittest.TestCase):
         mock_save_dm.assert_any_call("channel:888", "user", "alice: whats up")
         mock_save_dm.assert_any_call("channel:888", "assistant", "yo")
         mock_save_dm.assert_any_call("444", "user", "anyone can dm now")
+
+    def test_generate_compression_message_includes_video_and_user_stats(self):
+        captured = []
+
+        async def fake_completion(messages):
+            captured.extend(messages)
+            return '"bro 28 vids this week and now a 24mb tiktok?? shrinking it rn 💀"'
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "TIKBOT_LLM_BASE_URL": "http://100.117.113.116:11434/v1",
+                "TIKBOT_LLM_MODEL": "qwen3.5:9b",
+                "TIKBOT_LLM_SYSTEM_PROMPT": "you are tikbot",
+            },
+            clear=True,
+        ):
+            self.assertTrue(llm_chat_module.is_llm_compression_messages_enabled())
+            result = asyncio.run(
+                llm_chat_module.generate_compression_message(
+                    file_size_bytes=24_000_000,
+                    file_size_limit=8_000_000,
+                    duration_seconds=45,
+                    platform="tiktok",
+                    author_name="matt",
+                    user_stats={"last_24h": 5, "last_7d": 28, "all_time": 5456},
+                    sample_messages=["example line 1", "example line 2"],
+                    completion_fn=fake_completion,
+                )
+            )
+
+        self.assertEqual(result, "bro 28 vids this week and now a 24mb tiktok?? shrinking it rn 💀")
+        self.assertEqual(captured[0]["role"], "system")
+        self.assertIn("24.0MB", captured[1]["content"])
+        self.assertIn("tiktok", captured[1]["content"])
+        self.assertIn("5 in the last 24h, 28 in the last 7 days, 5456 all-time", captured[1]["content"])
+
+    def test_llm_compression_messages_can_be_disabled_via_env(self):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "TIKBOT_LLM_BASE_URL": "http://100.117.113.116:11434/v1",
+                "TIKBOT_LLM_MODEL": "qwen3.5:9b",
+                "TIKBOT_LLM_COMPRESSION_MESSAGES": "false",
+            },
+            clear=True,
+        ):
+            self.assertFalse(llm_chat_module.is_llm_compression_messages_enabled())
+
+    def test_send_llm_compression_notice_falls_back_on_error(self):
+        import main
+
+        message = _FakeMessage()
+        message.author = _FakeAuthor(name="matt.a.", user_id=111)
+
+        with mock.patch("main.getUserPostStats", return_value={"last_24h": 5, "last_7d": 28, "all_time": 5456}), \
+             mock.patch("main.generate_compression_message", new=mock.AsyncMock(side_effect=llm_chat_module.LLMChatError("offline"))), \
+             mock.patch("main.getCompressionMessage", return_value="static fallback"):
+            asyncio.run(
+                main._send_llm_compression_notice(
+                    message,
+                    file_size=18_000_000,
+                    file_size_limit=8_000_000,
+                    duration=30,
+                    downloadResponse={"platform": "tiktok"},
+                )
+            )
+
+        self.assertEqual([m["content"] for m in message.channel.sent], ["static fallback"])
+        self.assertEqual(message.channel.sent[0]["kwargs"].get("delete_after"), 180)
+
+    def test_send_compressed_video_cancels_slow_llm_notice_when_transcode_finishes_first(self):
+        import main
+
+        message = _FakeMessage()
+        download_response = {"videoId": "123", "platform": "tiktok"}
+        cancelled = []
+
+        async def slow_notice(*_args, **_kwargs):
+            try:
+                await asyncio.sleep(5)
+                await message.channel.send("too late")
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            input_file = os.path.join(tmpdir, "video.mp4")
+            with open(input_file, "wb") as fp:
+                fp.write(b"source")
+
+            def fast_transcode(_input_file, compressed_filename, _output_kwargs):
+                with open(compressed_filename, "wb") as fp:
+                    fp.write(b"compressed")
+
+            def fake_probe(_file_name):
+                return {
+                    "format": {"duration": "10"},
+                    "streams": [{"codec_type": "video", "duration": "10"}],
+                }
+
+            with mock.patch("main.is_llm_compression_messages_enabled", return_value=True), \
+                 mock.patch("main._send_llm_compression_notice", side_effect=slow_notice), \
+                 mock.patch("main._transcode_video", side_effect=fast_transcode), \
+                 mock.patch("main.ffmpeg.probe", side_effect=fake_probe, create=True), \
+                 mock.patch("main.savePost", autospec=True, return_value=None):
+                asyncio.run(
+                    main.send_compressed_video(
+                        message,
+                        input_file,
+                        10,
+                        8_000_000,
+                        download_response,
+                        False,
+                        file_size=15_000_000,
+                    )
+                )
+
+        self.assertEqual(cancelled, [True])
+        self.assertNotIn("too late", [m["content"] for m in message.channel.sent])
 
 
 class TestTikTokPlaywrightFallback(unittest.TestCase):

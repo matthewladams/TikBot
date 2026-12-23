@@ -2,6 +2,7 @@ import asyncio
 from datetime import datetime
 import logging
 import os
+import random
 import re
 import weakref
 
@@ -14,8 +15,10 @@ DEFAULT_SYSTEM_PROMPT = (
 )
 DEFAULT_MAX_HISTORY = 20
 DEFAULT_TIMEOUT_SECONDS = 60.0
+DEFAULT_COMPRESSION_TIMEOUT_SECONDS = 15.0
 DISCORD_MESSAGE_LIMIT = 2000
 RESET_COMMANDS = {"!reset", "!clear", "/reset", "/clear"}
+_FALSE_ENV_VALUES = {"0", "false", "no", "off"}
 
 _THINK_BLOCK_RE = re.compile(r"^\s*<think>.*?</think>\s*", re.DOTALL)
 _loop_user_locks = weakref.WeakKeyDictionary()
@@ -63,6 +66,25 @@ def get_llm_timeout_seconds():
         return value if value > 0 else DEFAULT_TIMEOUT_SECONDS
     except ValueError:
         return DEFAULT_TIMEOUT_SECONDS
+
+
+def get_llm_compression_timeout_seconds():
+    raw = os.getenv(
+        "TIKBOT_LLM_COMPRESSION_TIMEOUT",
+        str(DEFAULT_COMPRESSION_TIMEOUT_SECONDS),
+    )
+    try:
+        value = float(raw)
+        return value if value > 0 else DEFAULT_COMPRESSION_TIMEOUT_SECONDS
+    except ValueError:
+        return DEFAULT_COMPRESSION_TIMEOUT_SECONDS
+
+
+def is_llm_compression_messages_enabled():
+    if not is_dm_chat_configured():
+        return False
+    raw = os.getenv("TIKBOT_LLM_COMPRESSION_MESSAGES", "true").strip().lower()
+    return raw not in _FALSE_ENV_VALUES
 
 
 def get_allowed_dm_user_ids():
@@ -288,3 +310,105 @@ async def generate_dm_reply(
         await save_message(conversation_key, "user", stored_user_message)
         await save_message(conversation_key, "assistant", reply)
         return reply
+
+
+def _strip_surrounding_quotes(text):
+    cleaned = (text or "").strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'"}:
+        return cleaned[1:-1].strip()
+    return cleaned
+
+
+def build_compression_prompt(
+    *,
+    file_size_bytes=None,
+    file_size_limit=None,
+    duration_seconds=None,
+    platform=None,
+    author_name=None,
+    user_stats=None,
+    sample_messages=None,
+):
+    details = []
+    if author_name:
+        details.append(f"poster: {author_name}")
+    if platform and platform != "unknown":
+        details.append(f"platform: {platform}")
+    if file_size_bytes and file_size_limit:
+        details.append(
+            f"file size: {file_size_bytes / 1_000_000:.1f}MB "
+            f"(Discord limit: {file_size_limit / 1_000_000:.0f}MB)"
+        )
+    elif file_size_bytes:
+        details.append(f"file size: {file_size_bytes / 1_000_000:.1f}MB")
+    if duration_seconds and duration_seconds > 0:
+        details.append(f"duration: {int(round(duration_seconds))}s")
+    if isinstance(user_stats, dict):
+        last_24h = int(user_stats.get("last_24h") or 0)
+        last_7d = int(user_stats.get("last_7d") or 0)
+        all_time = int(user_stats.get("all_time") or 0)
+        if last_24h or last_7d or all_time:
+            details.append(
+                f"poster's video stats: {last_24h} in the last 24h, "
+                f"{last_7d} in the last 7 days, {all_time} all-time"
+            )
+
+    examples_block = ""
+    if sample_messages:
+        picked = list(sample_messages)
+        if len(picked) > 3:
+            picked = random.sample(picked, 3)
+        formatted = "\n".join(f"- {line}" for line in picked)
+        examples_block = (
+            "\nClassic TikBot compression lines for vibe inspiration "
+            "(do NOT copy these, invent a fresh one):\n"
+            f"{formatted}\n"
+        )
+
+    details_line = "; ".join(details) if details else "large video"
+    return (
+        "Write one short, funny Discord status message (1-2 short sentences max) "
+        "telling the channel you are compressing a video that is too big for Discord. "
+        f"Context: {details_line}."
+        f"{examples_block}"
+        "Output ONLY the message itself—no quotation marks, no @mentions, no explanation. "
+        "Naturally roast the video size, platform, or the poster's recent posting habits if it's funny."
+    )
+
+
+async def generate_compression_message(
+    *,
+    file_size_bytes=None,
+    file_size_limit=None,
+    duration_seconds=None,
+    platform=None,
+    author_name=None,
+    user_stats=None,
+    sample_messages=None,
+    completion_fn=None,
+    timeout_seconds=None,
+):
+    prompt = build_compression_prompt(
+        file_size_bytes=file_size_bytes,
+        file_size_limit=file_size_limit,
+        duration_seconds=duration_seconds,
+        platform=platform,
+        author_name=author_name,
+        user_stats=user_stats,
+        sample_messages=sample_messages,
+    )
+    messages = build_chat_messages([], prompt)
+    complete = request_chat_completion if completion_fn is None else completion_fn
+    resolved_timeout = (
+        get_llm_compression_timeout_seconds()
+        if timeout_seconds is None
+        else timeout_seconds
+    )
+    if completion_fn is None:
+        reply = await complete(messages, timeout_seconds=resolved_timeout)
+    else:
+        reply = await complete(messages)
+    cleaned = _strip_surrounding_quotes(reply)
+    if not cleaned:
+        raise LLMChatError("Empty compression message generated.")
+    return cleaned[:DISCORD_MESSAGE_LIMIT]

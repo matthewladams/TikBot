@@ -109,6 +109,24 @@ def doesPostExist(videoId, platform):
 	print(result)
 	return result
 
+def getUserPostStats(userId):
+	row = _run(
+		"SELECT "
+		"COUNT(*) FILTER (WHERE \"postDateTime\" >= NOW() - INTERVAL '24 hours'), "
+		"COUNT(*) FILTER (WHERE \"postDateTime\" >= NOW() - INTERVAL '7 days'), "
+		"COUNT(*) "
+		"FROM posts WHERE \"userId\"=(%s)",
+		(str(userId),),
+		fetch=True,
+	)
+	if not row:
+		return {"last_24h": 0, "last_7d": 0, "all_time": 0}
+	return {
+		"last_24h": int(row[0] or 0),
+		"last_7d": int(row[1] or 0),
+		"all_time": int(row[2] or 0),
+	}
+
 def saveDmMessage(userId, role, content):
 	_ensure_dm_table()
 	_run(
