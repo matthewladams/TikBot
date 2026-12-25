@@ -110,6 +110,12 @@ def is_dm_chat_allowed(user_id):
     return is_chat_allowed(user_id)
 
 
+def contains_bot_mention(text, bot_user_id):
+    if not text or bot_user_id is None:
+        return False
+    return bool(re.search(rf"<@!?{re.escape(str(bot_user_id))}>", text))
+
+
 def strip_bot_mention(text, bot_user_id):
     cleaned = text or ""
     if bot_user_id is not None:

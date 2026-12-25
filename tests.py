@@ -5,6 +5,7 @@ import os
 import tempfile
 import threading
 import time
+import types
 import unittest
 import shutil
 from unittest import mock
@@ -1461,6 +1462,70 @@ class TestDmLlmChat(unittest.TestCase):
 
         self.assertEqual(cancelled, [True])
         self.assertNotIn("too late", [m["content"] for m in message.channel.sent])
+
+    def test_handleMessage_ignores_channel_replies_to_media_but_allows_text_or_explicit_at(self):
+        import main
+
+        bot_user = _FakeAuthor(name="TikBot", user_id=777)
+
+        media_ref = types.SimpleNamespace(
+            message_id=10,
+            resolved=types.SimpleNamespace(content="", attachments=[object()], embeds=[]),
+        )
+        reply_to_media = _FakeMessage("oo tht looks fun")
+        reply_to_media.channel = _FakeChannel(name="tik-tok", channel_id=888)
+        reply_to_media.author = _FakeAuthor(name="stabby", user_id=222)
+        reply_to_media.mentions = [bot_user]
+        reply_to_media.reference = media_ref
+
+        uncached_media_channel = _FakeChannel(name="tik-tok", channel_id=888)
+        uncached_media_channel.fetch_message = mock.AsyncMock(
+            return_value=types.SimpleNamespace(content="", attachments=[object()], embeds=[])
+        )
+        reply_to_uncached_media = _FakeMessage("lmao nice")
+        reply_to_uncached_media.channel = uncached_media_channel
+        reply_to_uncached_media.author = _FakeAuthor(name="stabby", user_id=222)
+        reply_to_uncached_media.mentions = [bot_user]
+        reply_to_uncached_media.reference = types.SimpleNamespace(message_id=11, resolved=None)
+
+        explicit_at_on_media = _FakeMessage("<@777> what is this")
+        explicit_at_on_media.channel = _FakeChannel(name="tik-tok", channel_id=888)
+        explicit_at_on_media.author = _FakeAuthor(name="stabby", user_id=222)
+        explicit_at_on_media.mentions = [bot_user]
+        explicit_at_on_media.reference = media_ref
+
+        text_ref = types.SimpleNamespace(
+            message_id=12,
+            resolved=types.SimpleNamespace(content="nah bro", attachments=[], embeds=[]),
+        )
+        reply_to_text = _FakeMessage("fr?")
+        reply_to_text.channel = _FakeChannel(name="general", channel_id=889)
+        reply_to_text.author = _FakeAuthor(name="stabby", user_id=222)
+        reply_to_text.mentions = [bot_user]
+        reply_to_text.reference = text_ref
+
+        env = {
+            "TIKBOT_LLM_BASE_URL": "http://100.117.113.116:11434/v1",
+            "TIKBOT_LLM_MODEL": "qwen3.5:9b",
+            "TIKBOT_DM_ALLOWED_USERS": "",
+        }
+        with mock.patch.dict(os.environ, env, clear=False), \
+             mock.patch.object(main.discord, "DMChannel", _FakeDMChannel), \
+             mock.patch.object(type(main.client), "user", new_callable=mock.PropertyMock, return_value=bot_user), \
+             mock.patch("main.getRecentDmMessages", return_value=[]), \
+             mock.patch("main.saveDmMessage"), \
+             mock.patch("llm_chat.request_chat_completion", new=mock.AsyncMock(return_value="yo")) as mock_llm:
+            asyncio.run(main.handleMessage(reply_to_media))
+            asyncio.run(main.handleMessage(reply_to_uncached_media))
+            asyncio.run(main.handleMessage(explicit_at_on_media))
+            asyncio.run(main.handleMessage(reply_to_text))
+
+        self.assertEqual(reply_to_media.channel.sent, [])
+        self.assertEqual(reply_to_uncached_media.channel.sent, [])
+        uncached_media_channel.fetch_message.assert_awaited_once_with(11)
+        self.assertEqual([m["content"] for m in explicit_at_on_media.channel.sent], ["yo"])
+        self.assertEqual([m["content"] for m in reply_to_text.channel.sent], ["yo"])
+        self.assertEqual(mock_llm.await_count, 2)
 
 
 class TestTikTokPlaywrightFallback(unittest.TestCase):

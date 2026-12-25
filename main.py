@@ -20,6 +20,7 @@ from dbInteraction import (
 )
 from llm_chat import (
     LLMChatError,
+    contains_bot_mention,
     generate_compression_message,
     generate_dm_reply,
     is_chat_allowed,
@@ -439,6 +440,42 @@ def _is_bot_mentioned(message):
     return any(getattr(user, 'id', None) == getattr(bot_user, 'id', None) for user in mentions)
 
 
+async def _resolve_referenced_message(message):
+    reference = getattr(message, 'reference', None)
+    if reference is None:
+        return None
+    resolved = getattr(reference, 'resolved', None)
+    if resolved is not None and hasattr(resolved, 'attachments'):
+        return resolved
+    ref_id = getattr(reference, 'message_id', None)
+    if ref_id is None or not hasattr(message.channel, 'fetch_message'):
+        return None
+    try:
+        return await message.channel.fetch_message(ref_id)
+    except Exception as e:
+        logger.warning("Failed to fetch referenced message %s: %s", ref_id, e)
+        return None
+
+
+async def _should_reply_to_channel_mention(message):
+    if not _is_bot_mentioned(message):
+        return False
+    bot_user_id = getattr(client.user, 'id', None)
+    if contains_bot_mention(getattr(message, 'content', ''), bot_user_id):
+        return True
+    reference = getattr(message, 'reference', None)
+    if reference is None:
+        return True
+    ref_message = await _resolve_referenced_message(message)
+    if ref_message is None:
+        return False
+    if getattr(ref_message, 'attachments', None) or getattr(ref_message, 'embeds', None):
+        return False
+    if not (getattr(ref_message, 'content', None) or '').strip():
+        return False
+    return True
+
+
 async def handle_llm_chat(message, *, prompt_text=None, is_dm=True):
     """Handles LLM chat requests in DMs and server @mentions."""
     if is_dm:
@@ -537,8 +574,8 @@ async def handleMessage(message):
                 await message.author.send('👋')
             return
 
-        # Handle @TikBot mentions in any server channel
-        if _is_bot_mentioned(message) and is_chat_allowed(getattr(message.author, 'id', None)):
+        # Handle @TikBot mentions in any server channel (ignoring reply-pings to media posts)
+        if is_chat_allowed(getattr(message.author, 'id', None)) and await _should_reply_to_channel_mention(message):
             await handle_llm_chat(message, is_dm=False)
             return
 
